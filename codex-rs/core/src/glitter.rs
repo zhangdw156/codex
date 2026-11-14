@@ -13,7 +13,7 @@ use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use serde_json::Value;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
@@ -22,7 +22,7 @@ use tokio::io::BufReader;
 /// Capabilities exposed by the app-server without loading a user home or model.
 pub fn capabilities() -> Value {
     json!({"capabilities": [
-        "checkpoint_before_request", "scenario_tools_only", "ordered_tool_dispatch",
+        "checkpoint_before_request", "task_tools_only", "ordered_tool_dispatch",
         "terminal_tool_stop", "fatal_tool_errors", "failure_precedence", "resume_rollout"
     ]})
 }
@@ -31,33 +31,45 @@ pub(crate) fn enabled() -> bool {
     std::env::var_os("GLITTER_CODEX_SOCKET").is_some()
 }
 
-fn allowed_names() -> &'static HashSet<String> {
-    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        std::env::var("GLITTER_CODEX_TOOLS")
+fn tool_policy() -> &'static HashMap<String, HashSet<String>> {
+    static POLICY: OnceLock<HashMap<String, HashSet<String>>> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        std::env::var("GLITTER_CODEX_TOOL_POLICY")
             .ok()
             .and_then(|value| serde_json::from_str(&value).ok())
             .unwrap_or_default()
     })
 }
 
+fn restricted() -> bool {
+    enabled() || std::env::var_os("GLITTER_CODEX_TOOL_POLICY").is_some()
+}
+
 pub(crate) fn allowed(name: &ToolName) -> bool {
-    !enabled()
-        || (name.namespace.as_deref() == Some("mcp__gaia2") && allowed_names().contains(&name.name))
+    !restricted()
+        || name
+            .namespace
+            .as_ref()
+            .and_then(|ns| tool_policy().get(ns))
+            .is_some_and(|names| names.contains(&name.name))
 }
 
 pub(crate) fn restrict_specs(specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
-    if !enabled() {
+    if !restricted() {
         return specs;
     }
-    restrict_specs_to(specs, allowed_names())
+    restrict_specs_to(specs, tool_policy())
 }
 
-fn restrict_specs_to(specs: Vec<ToolSpec>, names: &HashSet<String>) -> Vec<ToolSpec> {
+fn restrict_specs_to(
+    specs: Vec<ToolSpec>,
+    policy: &HashMap<String, HashSet<String>>,
+) -> Vec<ToolSpec> {
     specs
         .into_iter()
         .filter_map(|spec| match spec {
-            ToolSpec::Namespace(mut namespace) if namespace.name == "mcp__gaia2" => {
+            ToolSpec::Namespace(mut namespace) => {
+                let names = policy.get(&namespace.name)?;
                 namespace.tools.retain(|tool| match tool {
                     ResponsesApiNamespaceTool::Function(tool) => names.contains(&tool.name),
                     ResponsesApiNamespaceTool::Custom(_) => false,
@@ -174,7 +186,7 @@ mod tests {
 
     #[test]
     fn scenario_filter_removes_host_tools_and_unlisted_mcp_tools() {
-        let allowed = HashSet::from(["echo".into()]);
+        let allowed = HashMap::from([("mcp__task".into(), HashSet::from(["echo".into()]))]);
         let specs = vec![
             ToolSpec::Function(tool("exec_command")),
             ToolSpec::Namespace(ResponsesApiNamespace {
@@ -183,7 +195,7 @@ mod tests {
                 tools: vec![ResponsesApiNamespaceTool::Function(tool("echo"))],
             }),
             ToolSpec::Namespace(ResponsesApiNamespace {
-                name: "mcp__gaia2".into(),
+                name: "mcp__task".into(),
                 description: String::new(),
                 tools: vec![
                     ResponsesApiNamespaceTool::Function(tool("echo")),
@@ -196,8 +208,8 @@ mod tests {
         let ToolSpec::Namespace(namespace) = &filtered[0] else {
             panic!("expected namespace")
         };
-        assert_eq!(namespace.name, "mcp__gaia2");
+        assert_eq!(namespace.name, "mcp__task");
         assert_eq!(namespace.tools.len(), 1);
-        assert!(restrict_specs_to(filtered, &HashSet::new()).is_empty());
+        assert!(restrict_specs_to(filtered, &HashMap::new()).is_empty());
     }
 }
